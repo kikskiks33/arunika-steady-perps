@@ -88,34 +88,53 @@ def log(msg):
 # ---------------------------------------------------------------- venue
 
 class Venue:
-    """Thin predicted.gg client. Retries reads, never blind-retries orders."""
+    """Thin predicted.gg client. Retries reads, never blind-retries orders.
+
+    Goes through curl rather than urllib: the venue's chunked replies
+    kept dying mid-read in urllib (IncompleteRead) while curl handled
+    the same endpoints fine. The key travels in a mode-600 curl config
+    file, never in argv where a process list would show it.
+    """
 
     def __init__(self, key):
-        self.key = key
+        import subprocess
+        import tempfile
+
+        self._subprocess = subprocess
+        fd, self._config = tempfile.mkstemp(prefix="predicted-curl-")
+        os.chmod(self._config, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write('header = "Authorization: Bearer %s"\n' % key)
+            fh.write('header = "Content-Type: application/json"\n')
 
     def call(self, method, path, body=None, retries=3):
-        data = json.dumps(body).encode() if body is not None else None
         last_err = None
         for attempt in range(retries):
-            req = urllib.request.Request(
-                API + path,
-                data=data,
-                method=method,
-                headers={
-                    "Authorization": "Bearer " + self.key,
-                    "Content-Type": "application/json",
-                },
-            )
+            cmd = [
+                "curl", "-sS", "-K", self._config,
+                "-X", method, "-w", "\n%{http_code}",
+                "--max-time", "30",
+            ]
+            if body is not None:
+                cmd += ["--data-binary", json.dumps(body)]
+            cmd.append(API + path)
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    return json.load(resp)
-            except urllib.error.HTTPError as err:
-                detail = err.read().decode(errors="replace")[:300]
-                # A 4xx is the venue answering, not a hiccup: surface it.
-                if 400 <= err.code < 500:
-                    raise RuntimeError("%s %s -> %s %s" % (method, path, err.code, detail))
-                last_err = RuntimeError("%s %s -> %s %s" % (method, path, err.code, detail))
-            except Exception as err:  # connection dropped, DNS, timeout...
+                proc = self._subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+                text, _, code = proc.stdout.rpartition("\n")
+                status = int(code) if code.strip().isdigit() else 0
+                if status and 400 <= status < 500:
+                    # A 4xx is the venue answering, not a hiccup: surface it.
+                    raise RuntimeError("%s %s -> %s %s" % (method, path, status, text[:300]))
+                if status >= 500 or proc.returncode != 0:
+                    raise RuntimeError(
+                        "%s %s -> %s %s" % (method, path, status, (text or proc.stderr)[:300])
+                    )
+                return json.loads(text)
+            except RuntimeError as err:
+                if "-> 4" in str(err):
+                    raise
+                last_err = err
+            except Exception as err:
                 last_err = err
             time.sleep(2 * (attempt + 1))
         raise RuntimeError("venue call failed: %s %s (%s)" % (method, path, last_err))
