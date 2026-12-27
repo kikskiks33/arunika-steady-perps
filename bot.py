@@ -363,6 +363,19 @@ class Bot:
             log("ORDER FAIL %s %s %s qty=%s (%s): %s" % (tag, side, symbol, qty, why, err))
             return None
         order = resp.get("order", {})
+        # Fills land asynchronously: the POST answers "accepted" with
+        # filled_qty 0 and the fill shows up a beat later. Poll the
+        # order by its tag until it settles, or every entry would
+        # look like it never happened.
+        for _ in range(10):
+            if order.get("status") in ("filled", "cancelled", "rejected", "expired"):
+                break
+            time.sleep(2)
+            rows = self.venue.call(
+                "GET", "/v1/orders?client_order_id=" + tag
+            ).get("items", [])
+            if rows:
+                order = rows[0]
         log(
             "ORDER %s %s %s qty=%s status=%s filled=%s avg=%s fees=%s (%s)"
             % (
